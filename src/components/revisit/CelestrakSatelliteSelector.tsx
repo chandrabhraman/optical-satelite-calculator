@@ -9,6 +9,7 @@ import {
   filterSatellitesByName,
   getUniqueConstellations,
   CelestrakSatellite,
+  fetchActiveTLEText,
 } from "@/utils/celestrakApi";
 
 interface CelestrakSatelliteSelectorProps {
@@ -49,19 +50,10 @@ const CelestrakSatelliteSelector: React.FC<CelestrakSatelliteSelectorProps> = ({
       setLoadingProgress(10);
       setLoadingStage("Downloading TLE data...");
       
-      const response = await fetch(
-        'https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle',
-        { mode: 'cors' }
-      );
-      
-      if (!response.ok) {
-        throw new Error(`Failed to fetch TLEs: ${response.status}`);
-      }
-      
       setLoadingProgress(50);
       setLoadingStage("Processing satellite data...");
       
-      const tleText = await response.text();
+      const tleText = await fetchActiveTLEText(setLoadingStage);
       const lines = tleText.trim().split('\n');
       const satellites: CelestrakSatellite[] = [];
       const totalLines = lines.length;

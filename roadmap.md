@@ -1,0 +1,2 @@
+- [x] Celestrak mirror fallback
+- [ ] First ad campaign: brief, research, channel choice

@@ -39,16 +39,7 @@ export const KNOWN_CONSTELLATIONS = [
  * Fetch active satellite TLEs from Celestrak
  */
 export async function fetchActiveSatellites(): Promise<CelestrakSatellite[]> {
-  const response = await fetch(
-    'https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle',
-    { mode: 'cors' }
-  );
-  
-  if (!response.ok) {
-    throw new Error(`Failed to fetch TLEs: ${response.status}`);
-  }
-  
-  const tleText = await response.text();
+  const tleText = await fetchActiveTLEText();
   return parseTLEBatch(tleText);
 }
 
@@ -200,4 +191,81 @@ export async function fetchSatelliteCountries(
   }
   
   return countries;
+}
+
+/** Celestrak mirror (OMM JSON) used when celestrak.org is unreachable */
+export const CELESTRAK_MIRROR_URL =
+  'https://raw.githubusercontent.com/satvisorcom/satvisor-data/master/celestrak/json/active.json';
+
+export interface OMMRecord {
+  OBJECT_NAME: string; OBJECT_ID?: string; EPOCH: string; MEAN_MOTION: number;
+  ECCENTRICITY: number; INCLINATION: number; RA_OF_ASC_NODE: number;
+  ARG_OF_PERICENTER: number; MEAN_ANOMALY: number; EPHEMERIS_TYPE?: number;
+  CLASSIFICATION_TYPE?: string; NORAD_CAT_ID: number; ELEMENT_SET_NO?: number;
+  REV_AT_EPOCH?: number; BSTAR: number; MEAN_MOTION_DOT: number; MEAN_MOTION_DDOT: number;
+}
+
+function tleChecksum(line: string): number {
+  let s = 0;
+  for (const c of line) { if (c >= '0' && c <= '9') s += +c; else if (c === '-') s += 1; }
+  return s % 10;
+}
+
+/** TLE "assumed decimal" exponent field, e.g. 0.00055859 -> " 55859-3" */
+function expField(v: number): string {
+  if (!v) return ' 00000+0';
+  const sign = v < 0 ? '-' : ' ';
+  let a = Math.abs(v), e = Math.floor(Math.log10(a)) + 1;
+  let m = Math.round(a / Math.pow(10, e) * 1e5);
+  if (m >= 1e5) { m = Math.round(m / 10); e += 1; }
+  return `${sign}${String(m).padStart(5, '0')}${e < 0 ? '-' : '+'}${Math.abs(e)}`;
+}
+
+function alpha5(id: number): string {
+  if (id < 100000) return String(id).padStart(5, '0');
+  const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  return letters[Math.floor(id / 10000) - 10] + String(id % 10000).padStart(4, '0');
+}
+
+/** Exact epoch conversion from ISO string (keeps microsecond precision) */
+function epochField(iso: string): string {
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?/);
+  if (!m) throw new Error('Bad epoch ' + iso);
+  const [y, mo, d, h, mi, s] = m.slice(1, 7).map(Number);
+  const frac = m[7] ? parseFloat(m[7]) : 0;
+  const doy = (Date.UTC(y, mo - 1, d) - Date.UTC(y, 0, 1)) / 86400000 + 1;
+  const day = doy + (h * 3600 + mi * 60 + s + frac) / 86400;
+  return `${String(y % 100).padStart(2, '0')}${day.toFixed(8).padStart(12, '0')}`;
+}
+
+export function ommToTLE(o: OMMRecord): { line1: string; line2: string } {
+  const id = alpha5(o.NORAD_CAT_ID);
+  const intl = (o.OBJECT_ID || '').match(/^\d{2}(\d{2})-(\d{3})(\w*)/);
+  const intlStr = (intl ? `${intl[1]}${intl[2]}${intl[3]}` : '').padEnd(8, ' ');
+  const nd = o.MEAN_MOTION_DOT || 0;
+  const ndot = (nd < 0 ? '-' : ' ') + Math.abs(nd).toFixed(8).replace(/^0/, '');
+  const l1 = `1 ${id}${o.CLASSIFICATION_TYPE || 'U'} ${intlStr} ${epochField(o.EPOCH)} ${ndot} ${expField(o.MEAN_MOTION_DDOT || 0)} ${expField(o.BSTAR || 0)} ${o.EPHEMERIS_TYPE ?? 0} ${String((o.ELEMENT_SET_NO ?? 999) % 10000).padStart(4, ' ')}`;
+  const ecc = Math.round(o.ECCENTRICITY * 1e7).toString().padStart(7, '0');
+  const f = (v: number) => v.toFixed(4).padStart(8, ' ');
+  const l2 = `2 ${id} ${f(o.INCLINATION)} ${f(o.RA_OF_ASC_NODE)} ${ecc} ${f(o.ARG_OF_PERICENTER)} ${f(o.MEAN_ANOMALY)} ${o.MEAN_MOTION.toFixed(8).padStart(11, ' ')}${String((o.REV_AT_EPOCH ?? 0) % 100000).padStart(5, ' ')}`;
+  return { line1: l1 + tleChecksum(l1), line2: l2 + tleChecksum(l2) };
+}
+
+/** Fetch active TLE text from Celestrak, falling back to the GitHub mirror */
+export async function fetchActiveTLEText(onStage?: (s: string) => void): Promise<string> {
+  try {
+    const r = await fetch('https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle',
+      { mode: 'cors', signal: AbortSignal.timeout(20000) });
+    if (!r.ok) throw new Error(`Celestrak ${r.status}`);
+    const t = await r.text();
+    if (!/^1 /m.test(t)) throw new Error('Celestrak returned no TLEs');
+    return t;
+  } catch (e) {
+    console.warn('Celestrak unavailable, using mirror:', e);
+    onStage?.('Celestrak unavailable — using mirror...');
+    const r = await fetch(CELESTRAK_MIRROR_URL);
+    if (!r.ok) throw new Error(`Failed to fetch TLEs from Celestrak and mirror (${r.status})`);
+    const data: OMMRecord[] = await r.json();
+    return data.map(o => { const { line1, line2 } = ommToTLE(o); return `${o.OBJECT_NAME}\n${line1}\n${line2}`; }).join('\n');
+  }
 }
